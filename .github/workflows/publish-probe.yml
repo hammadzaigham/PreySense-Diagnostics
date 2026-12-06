@@ -1,0 +1,160 @@
+name: Build and publish PreySense Probe
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/publish-probe.yml
+  workflow_dispatch:
+    inputs:
+      probe_version:
+        description: "Collector/package version (must match ScriptVersion in the source)"
+        required: true
+        default: "1.3.2"
+        type: string
+      source_ref:
+        description: "Exact PreySense source commit, branch, or tag to package"
+        required: true
+        default: "d90bfeb70b7d54755381faf9515604961f581e30"
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: probe-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package-and-release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out diagnostics release repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check out the exact PreySense source
+        uses: actions/checkout@v4
+        with:
+          repository: hammadzaigham/PreySense
+          ref: ${{ github.event.inputs.source_ref || 'd90bfeb70b7d54755381faf9515604961f581e30' }}
+          path: source
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run collector regression suite
+        shell: pwsh
+        run: |
+          python -m unittest discover -s source/tools/hardware-research -p 'test_*.py'
+          if ($LASTEXITCODE -ne 0) { throw "Collector regression suite failed ($LASTEXITCODE)." }
+
+      - name: Build and verify the standalone Probe package
+        shell: pwsh
+        env:
+          PROBE_VERSION: ${{ github.event.inputs.probe_version || '1.3.2' }}
+        run: |
+          if ($env:PROBE_VERSION -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Invalid Probe version: $env:PROBE_VERSION"
+          }
+
+          $sourceScript = Get-Content -LiteralPath 'source/tools/hardware-research/Collect-HardwareReport.ps1' -Raw
+          $versionPattern = "(?m)^\$ScriptVersion = '$([regex]::Escape($env:PROBE_VERSION))'$"
+          if ($sourceScript -notmatch $versionPattern) {
+            throw "Source collector ScriptVersion does not match requested package version $env:PROBE_VERSION."
+          }
+
+          & 'source/tools/Prepare-ProbePackage.ps1' -Output 'dist/probe'
+          if ($LASTEXITCODE -ne 0) { throw 'Prepare-ProbePackage.ps1 failed.' }
+
+          $packageDir = Join-Path (Get-Location) 'source/dist/probe'
+          $zipPath = Join-Path $packageDir 'PreySense-Probe.zip'
+          $checksumPath = "$zipPath.sha256"
+          if (!(Test-Path -LiteralPath $zipPath) -or !(Test-Path -LiteralPath $checksumPath)) {
+            throw 'The package ZIP or SHA-256 checksum was not generated.'
+          }
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [IO.Compression.ZipFile]::OpenRead($zipPath)
+          try {
+            $entries = @($archive.Entries | ForEach-Object { $_.FullName })
+            $required = @(
+              'README.md',
+              'Collect-HardwareReport.ps1',
+              'Extract-FirmwareInfo.ps1',
+              'Get-AcerFirmwarePackage.ps1',
+              'extract_factory_fans.py',
+              'extract_sfx_firmware.py',
+              'analyze_reports.py',
+              'probe-definitions.json'
+            )
+            $missing = @($required | Where-Object { $_ -notin $entries })
+            if ($missing.Count -gt 0) { throw "Package is missing entries: $($missing -join ', ')" }
+
+            $entry = $archive.GetEntry('Collect-HardwareReport.ps1')
+            $reader = [IO.StreamReader]::new($entry.Open())
+            try { $packagedCollector = $reader.ReadToEnd() } finally { $reader.Dispose() }
+            if ($packagedCollector -notmatch $versionPattern) {
+              throw 'Packaged collector has the wrong version.'
+            }
+            if ($packagedCollector -notmatch '\(\?<!\[0-9A-Fa-f\]\[:-\]\).*\(\?!\[:-\]\[0-9A-Fa-f\]\)') {
+              throw 'Packaged collector is missing the ERM4/XRAM-safe MAC redaction expression.'
+            }
+          }
+          finally {
+            $archive.Dispose()
+          }
+
+          $versionedZip = Join-Path $packageDir "PreySense-Probe-v$($env:PROBE_VERSION).zip"
+          Copy-Item -LiteralPath $zipPath -Destination $versionedZip
+          $hash = (Get-FileHash -LiteralPath $versionedZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -LiteralPath "$versionedZip.sha256" -Value "$hash  $(Split-Path -Leaf $versionedZip)" -Encoding ascii
+
+          $stableHash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          Set-Content -LiteralPath $checksumPath -Value "$stableHash  PreySense-Probe.zip" -Encoding ascii
+
+          "Package version: $env:PROBE_VERSION" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          "SHA-256: $stableHash" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          "Archive entries: $($entries.Count)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
+
+      - name: Publish versioned and latest-download assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROBE_VERSION: ${{ github.event.inputs.probe_version || '1.3.2' }}
+        run: |
+          $tag = "probe-v$($env:PROBE_VERSION)"
+          gh release view $tag --repo $env:GITHUB_REPOSITORY *> $null
+          if ($LASTEXITCODE -eq 0) {
+            throw "Release $tag already exists. Choose a new version rather than overwriting a published package."
+          }
+          $LASTEXITCODE = 0
+
+          $packageDir = Join-Path (Get-Location) 'source/dist/probe'
+          $versionedZip = Join-Path $packageDir "PreySense-Probe-v$($env:PROBE_VERSION).zip"
+          $versionedSha = "$versionedZip.sha256"
+          $stableZip = Join-Path $packageDir 'PreySense-Probe.zip'
+          $stableSha = "$stableZip.sha256"
+          $notesPath = Join-Path $env:RUNNER_TEMP 'probe-release-notes.md'
+
+          @"
+          ## Changes
+
+          - Fixes MAC-address redaction false positives inside longer dash-separated ERM4/XRAM hexadecimal dumps.
+          - Preserves redaction of genuine standalone MAC addresses.
+          - Includes regression coverage for both standalone MAC addresses and multi-byte hexadecimal dumps.
+          - Keeps the collector read-only by default; no fan, power, EC, HID, or firmware writes are introduced.
+
+          This is a standalone diagnostic package. It does not change the PreySense desktop application or its updater.
+          "@ | Set-Content -LiteralPath $notesPath -Encoding utf8
+
+          gh release create $tag $versionedZip $versionedSha $stableZip $stableSha --repo $env:GITHUB_REPOSITORY --title "PreySense Probe v$($env:PROBE_VERSION) - Standalone Hardware Diagnostics" --notes-file $notesPath --latest
+          if ($LASTEXITCODE -ne 0) { throw "GitHub release publication failed ($LASTEXITCODE)." }
+
+          gh release view $tag --repo $env:GITHUB_REPOSITORY
